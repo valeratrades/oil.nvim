@@ -17,6 +17,45 @@ local FIELD_META = constants.FIELD_META
 -- map of path->last entry under cursor
 local last_cursor_entry = {}
 
+local render_buffer
+-- bufnr -> sorted displayable {entry, is_hidden} of the last full listing; only a prefix of it is rendered
+local displayed_entries = {}
+-- bufnr -> how many of displayed_entries are rendered
+local render_limit = {}
+local truncation_ns = vim.api.nvim_create_namespace("OilTruncated")
+local buffers_locked = false
+
+---@param bufnr integer
+---@return integer
+local function page_budget(bufnr)
+  local height = 0
+  for _, winid in ipairs(vim.fn.win_findbuf(bufnr)) do
+    height = math.max(height, vim.api.nvim_win_get_height(winid))
+  end
+  return 2 * (height > 0 and height or vim.o.lines)
+end
+
+---@param bufnr integer
+---@return boolean
+local function is_truncated(bufnr)
+  local displayed = displayed_entries[bufnr]
+  return displayed ~= nil and #displayed > render_limit[bufnr]
+end
+
+---@param bufnr integer
+---@param adapter oil.Adapter
+---@return boolean
+local function can_modify(bufnr, adapter)
+  return not buffers_locked and adapter.is_modifiable(bufnr) and not is_truncated(bufnr) -- unrendered entries would parse as deleted
+end
+
+---Rerender from the last listing, honoring a changed render_limit or last cursor entry
+---@param bufnr integer
+local function render_further(bufnr)
+  render_buffer(bufnr, { reuse_entries = true })
+  vim.bo[bufnr].modifiable = can_modify(bufnr, assert(util.get_adapter(bufnr, true)))
+end
+
 ---@param name string
 ---@param bufnr integer
 ---@return boolean display
@@ -44,6 +83,10 @@ M.maybe_set_cursor = function()
   local entry_name = last_cursor_entry[bufname]
   if not entry_name then
     return
+  end
+  local bufnr = vim.api.nvim_get_current_buf()
+  if is_truncated(bufnr) and not vim.b[bufnr].oil_rendering then
+    render_further(bufnr)
   end
   local line_count = vim.api.nvim_buf_line_count(0)
   for lnum = 1, line_count do
@@ -130,7 +173,6 @@ M.get_all_buffers = function()
   return vim.tbl_filter(vim.api.nvim_buf_is_loaded, vim.tbl_keys(session))
 end
 
-local buffers_locked = false
 ---Make all oil buffers nomodifiable
 M.lock_buffers = function()
   buffers_locked = true
@@ -148,7 +190,7 @@ M.unlock_buffers = function()
     if vim.api.nvim_buf_is_loaded(bufnr) then
       local adapter = util.get_adapter(bufnr, true)
       if adapter then
-        vim.bo[bufnr].modifiable = adapter.is_modifiable(bufnr)
+        vim.bo[bufnr].modifiable = can_modify(bufnr, adapter)
       end
     end
   end
@@ -417,6 +459,8 @@ M.initialize = function(bufnr)
     callback = function()
       local view_data = session[bufnr]
       session[bufnr] = nil
+      displayed_entries[bufnr] = nil
+      render_limit[bufnr] = nil
       if view_data and view_data.fs_event then
         view_data.fs_event:stop()
       end
@@ -431,6 +475,25 @@ M.initialize = function(bufnr)
         vim.b[args.buf].oil_dirty = nil
         M.render_buffer_async(args.buf, opts)
       end
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "CursorMoved", "WinScrolled" }, {
+    desc = "Render more of a truncated oil listing",
+    group = "Oil",
+    buffer = bufnr,
+    callback = function()
+      if vim.b[bufnr].oil_rendering or not is_truncated(bufnr) then
+        return
+      end
+      local wanted = 0
+      for _, winid in ipairs(vim.fn.win_findbuf(bufnr)) do
+        wanted = math.max(wanted, vim.fn.line("w$", winid) + vim.api.nvim_win_get_height(winid))
+      end
+      if wanted <= vim.api.nvim_buf_line_count(bufnr) then
+        return
+      end
+      render_limit[bufnr] = math.max(wanted, 2 * render_limit[bufnr]) -- geometric, so scrolling far costs amortized O(n)
+      render_further(bufnr)
     end,
   })
   local timer
@@ -640,8 +703,9 @@ end
 ---@param opts nil|table
 ---    jump boolean
 ---    jump_first boolean
+---    reuse_entries boolean
 ---@return boolean
-local function render_buffer(bufnr, opts)
+render_buffer = function(bufnr, opts)
   if bufnr == 0 then
     bufnr = vim.api.nvim_get_current_buf()
   end
@@ -652,18 +716,28 @@ local function render_buffer(bufnr, opts)
   opts = vim.tbl_extend("keep", opts or {}, {
     jump = false,
     jump_first = false,
+    reuse_entries = false,
   })
   local scheme = util.parse_url(bufname)
   local adapter = util.get_adapter(bufnr, true)
   if not scheme or not adapter then
     return false
   end
-  local entries = cache.list_url(bufname)
-  local entry_list = vim.tbl_values(entries)
-
-  -- Only sort the entries once we have them all
-  if not vim.b[bufnr].oil_rendering then
-    table.sort(entry_list, get_sort_function(adapter, #entry_list))
+  local displayed = opts.reuse_entries and displayed_entries[bufnr]
+  if not displayed then
+    local entry_list = vim.tbl_values(cache.list_url(bufname))
+    -- Only sort the entries once we have them all
+    if not vim.b[bufnr].oil_rendering then
+      table.sort(entry_list, get_sort_function(adapter, #entry_list))
+    end
+    displayed = {}
+    for _, entry in ipairs(entry_list) do
+      local should_display, is_hidden = M.should_display(entry[FIELD_NAME], bufnr)
+      if should_display then
+        table.insert(displayed, { entry, is_hidden })
+      end
+    end
+    displayed_entries[bufnr] = displayed
   end
 
   local jump_idx
@@ -688,18 +762,25 @@ local function render_buffer(bufnr, opts)
     table.insert(line_table, cols)
   end
 
-  for _, entry in ipairs(entry_list) do
-    local should_display, is_hidden = M.should_display(entry[FIELD_NAME], bufnr)
-    if should_display then
-      local cols = M.format_entry_cols(entry, column_defs, col_width, adapter, is_hidden, bufnr)
-      table.insert(line_table, cols)
-
-      local name = entry[FIELD_NAME]
-      if seek_after_render == name then
+  local limit = render_limit[bufnr] or page_budget(bufnr)
+  if seek_after_render then
+    for i, item in ipairs(displayed) do
+      if item[1][FIELD_NAME] == seek_after_render then
         seek_after_render_found = true
-        jump_idx = #line_table
+        jump_idx = #line_table + i
+        limit = math.max(limit, i + page_budget(bufnr))
+        break
       end
     end
+  end
+  render_limit[bufnr] = limit
+
+  for i = 1, math.min(limit, #displayed) do
+    local entry, is_hidden = unpack(displayed[i])
+    table.insert(
+      line_table,
+      M.format_entry_cols(entry, column_defs, col_width, adapter, is_hidden, bufnr)
+    )
   end
 
   local lines, highlights = util.render_table(line_table, col_width, col_align)
@@ -709,6 +790,12 @@ local function render_buffer(bufnr, opts)
   vim.bo[bufnr].modifiable = false
   vim.bo[bufnr].modified = false
   util.set_highlights(bufnr, highlights)
+  vim.api.nvim_buf_clear_namespace(bufnr, truncation_ns, 0, -1)
+  if #displayed > limit then
+    vim.api.nvim_buf_set_extmark(bufnr, truncation_ns, #lines - 1, 0, {
+      virt_lines = { { { string.format("… %d more", #displayed - limit), "Comment" } } },
+    })
+  end
 
   if opts.jump then
     -- TODO why is the schedule necessary?
@@ -940,7 +1027,7 @@ M.render_buffer_async = function(bufnr, opts, callback)
     render_buffer(bufnr, { jump = true })
     M.set_last_cursor(bufname, nil)
     vim.bo[bufnr].undolevels = vim.api.nvim_get_option_value("undolevels", { scope = "global" })
-    vim.bo[bufnr].modifiable = not buffers_locked and adapter.is_modifiable(bufnr)
+    vim.bo[bufnr].modifiable = can_modify(bufnr, adapter)
     if callback then
       callback()
     end
